@@ -12,18 +12,28 @@ In live operations, four recurring telemetry hazards degrade naive monitoring pi
 
 ## 2. Module Topology and Data Flow
 
-The codebase is organized into eight independent sub-packages coordinated by `liquid_cooling_pue.runtime`:
+The codebase is organized into independent sub-packages coordinated by `liquid_cooling_pue.runtime`:
 
 ```
 rack_telemetry ──► delta_moments ──► sensor_norm ────────┐
                         │                                 ├──► anomaly_scorer ──► cap_controller
                         ├──► dead_probe_guard ────────────┤                              │
-                        └──► cooling_drift ───────────────┼──────────────────────────────┤
+                        ├──► cooling_drift ───────────────┼──────────────────────────────┤
+                        └──► calibration_guard ───────────┘                              │
                                                           │                              ▼
-dc_state_db (baselines, quarantine, ledger, rollback) ────┴──────────────────────────────┘
+dc_state_db (baselines, loop calibrations, quarantine, ledger, rollback) ────────────────┘
 ```
 
 All cross-module dependencies form a directed acyclic graph. Every sub-package exposes typed dataclasses and error codes in `contracts.py` and stateful processing logic in `service.py`.
+
+### 2.1 Per-Loop Calibration Guard
+
+`calibration_guard` answers a narrower question than the pod-level anomaly pipeline: *does this specific coolant loop need a fresh calibration?*
+
+- State is keyed by `(pod_id, loop_id)` and pinned to that loop's own calibration version, stored in the `loop_cooling_baselines` / `loop_active_version` SQLite tables. Version counters are independent per loop, so concurrent rollouts on sibling loops never collide, and loop rollouts never touch the pod-scoped throttle ledger.
+- Each channel keeps a bounded raw-sample ring plus deviation/nominal streak counters. A spike alone reaches only `PENDING`; `RECALIBRATE` latches after a short consecutive deviation run (default 3 samples) and clears only after a sustained recovery run, giving both spike immunity and fast detection of real under-load drift.
+- On `sync_baseline` (publish or rollback) the latches reset while the retained rings survive; the ring is immediately replayed against the restored mean/std. This makes the first diagnostic read after a rollback reflect readings already received on shift, with no wait for new frames.
+- Only `VALID` finite readings are scored, and dead/quarantined channels are excluded using the same `dead_probe_guard` assessment as the main pipeline.
 
 ## 3. Baseline Version Propagation and Consistency
 

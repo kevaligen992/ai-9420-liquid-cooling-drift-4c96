@@ -18,8 +18,9 @@ High-density AI compute pods rely on direct-to-chip liquid cooling distribution 
 - `liquid_cooling_pue.dead_probe_guard`: Stuck/flatline probe detector, channel quarantine manager, and redundant-loop fallback estimator.
 - `liquid_cooling_pue.anomaly_scorer`: Bounded anomaly probability and out-of-distribution scorer separating genuine PUE degradation from inlet ambient shifts.
 - `liquid_cooling_pue.cooling_drift`: Sliding-window distribution drift monitor handling sparse bins and steady-state nocturnal load windows.
+- `liquid_cooling_pue.calibration_guard`: Per-coolant-loop recalibration warning guard. Spike-robust streak latching (a lone spike can neither raise nor clear a warning), fast confirmation of sustained under-load drift, per-loop calibration-version isolation, and immediate re-scoring of retained readings after a calibration rollback.
 - `liquid_cooling_pue.cap_controller`: Version-pinned rack power-cap and CDU throttling arbiter with hysteresis and idempotent decision keys.
-- `liquid_cooling_pue.dc_state_db`: SQLite WAL persistence for versioned cooling baselines, dead-probe blocklists, optimistic concurrency locks, idempotent throttle ledgers, and rollback audit logs.
+- `liquid_cooling_pue.dc_state_db`: SQLite WAL persistence for versioned cooling baselines, loop-scoped calibrations, dead-probe blocklists, optimistic concurrency locks, idempotent throttle ledgers, and rollback audit logs.
 
 ## Quick Start
 
@@ -48,6 +49,8 @@ PYTHONPATH=src python3 -m liquid_cooling_pue.cli serve --host 0.0.0.0 --port 800
 - `GET /api/v1/pods/<pod_id>/diagnostics`: Retrieve current pod moments, drift status, anomaly score, and active power-cap state.
 - `GET /api/v1/pods/<pod_id>/dead-probes`: List quarantined dead probes for a pod and support probe replacement synchronization.
 - `POST /api/v1/cooling-baselines`: Publish or roll back a versioned cooling baseline with optimistic version checks.
+- `GET /api/v1/pods/<pod_id>/loops/<loop_id>/calibration`: Read the per-loop recalibration warning against that loop's active calibration version.
+- `POST /api/v1/pods/<pod_id>/loops/<loop_id>/calibration`: Publish or roll back a loop-scoped calibration with per-loop optimistic version checks; retained readings are re-scored immediately.
 
 ## Container Deployment
 

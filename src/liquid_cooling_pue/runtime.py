@@ -16,6 +16,11 @@ from .anomaly_scorer import (
     AnomalyScorerConfig,
     StableAnomalyScorer,
 )
+from .calibration_guard import (
+    CalibrationGuard,
+    CalibrationGuardConfig,
+    CalibrationWarningReport,
+)
 from .cap_controller import (
     CapAction,
     CapControllerConfig,
@@ -77,6 +82,7 @@ class RuntimeConfig:
     anomaly: AnomalyScorerConfig
     drift: DriftConfig
     controller: CapControllerConfig
+    calibration: CalibrationGuardConfig
 
     @classmethod
     def load(
@@ -99,6 +105,7 @@ class RuntimeConfig:
         an = raw.get("anomaly", {})
         dr = raw.get("drift", {})
         ct = raw.get("controller", {})
+        cg = raw.get("calibration", {})
 
         return cls(
             data_dir=resolved_dir,
@@ -137,6 +144,12 @@ class RuntimeConfig:
                 throttle_score_threshold=float(an.get("throttle_score_threshold", 0.78)),
                 isolate_score_threshold=float(an.get("isolate_score_threshold", 0.92)),
             ),
+            calibration=CalibrationGuardConfig(
+                deviation_z_threshold=float(cg.get("deviation_z_threshold", 2.5)),
+                raise_confirmations=int(cg.get("raise_confirmations", 3)),
+                clear_confirmations=int(cg.get("clear_confirmations", 3)),
+                sample_buffer_size=int(cg.get("sample_buffer_size", 24)),
+            ),
         )
 
     @staticmethod
@@ -164,11 +177,13 @@ class LiquidCoolingRuntime:
         self.anomaly_scorer = StableAnomalyScorer(config=self.config.anomaly)
         self.drift_monitor = CoolingDriftMonitor(config=self.config.drift)
         self.cap_arbiter = RackCapArbiter(config=self.config.controller)
+        self.calibration_guard = CalibrationGuard(config=self.config.calibration)
         self._moment_engines: dict[str, MultivariateMomentEngine] = {}
         self._latest_anomaly: dict[str, AnomalyAssessment] = {}
         self._latest_dead: dict[str, DeadProbeAssessment] = {}
         self._latest_drift: dict[str, CoolingDriftReport] = {}
         self._latest_decision: dict[str, CapDecision] = {}
+        self._latest_calibration: dict[tuple[str, str], CalibrationWarningReport] = {}
 
     def close(self) -> None:
         self.store.close()
@@ -191,6 +206,21 @@ class LiquidCoolingRuntime:
                 operator="auto-bootstrap",
             )
         self._sync_pod_modules(pod_id, active)
+        return active
+
+    def _ensure_loop_calibration(self, pod_id: str, loop_id: str) -> CoolingBaselineRecord:
+        """Provision and sync the loop-scoped calibration used by the warning guard."""
+        active = self.store.get_active_loop_baseline(pod_id, loop_id)
+        if active is None:
+            active = self.store.publish_loop_baseline(
+                pod_id=pod_id,
+                loop_id=loop_id,
+                channel_means=DEFAULT_BASELINE_MEANS,
+                channel_stds=DEFAULT_BASELINE_STDS,
+                operator="auto-bootstrap",
+            )
+        if self.calibration_guard.active_version(pod_id, loop_id) != active.baseline_version:
+            self.calibration_guard.sync_baseline(active)
         return active
 
     def _sync_pod_modules(self, pod_id: str, baseline: CoolingBaselineRecord) -> None:
@@ -246,6 +276,80 @@ class LiquidCoolingRuntime:
                 "rollback_audit": audit.to_dict(),
             }
 
+    def publish_loop_calibration(
+        self,
+        pod_id: str,
+        loop_id: str,
+        channel_means: dict[str, float],
+        channel_stds: dict[str, float],
+        operator: str = "thermal-ops",
+        expected_version: int | None = None,
+    ) -> dict[str, Any]:
+        """Publish a new calibration version for one loop and re-score retained readings."""
+        with self._lock:
+            record = self.store.publish_loop_baseline(
+                pod_id=pod_id,
+                loop_id=loop_id,
+                channel_means=channel_means,
+                channel_stds=channel_stds,
+                operator=operator,
+                expected_version=expected_version,
+            )
+            report = self.calibration_guard.sync_baseline(record)
+            self._latest_calibration[(pod_id, loop_id)] = report
+            return {
+                "baseline": record.to_dict(),
+                "calibration_warning": report.to_dict(),
+            }
+
+    def rollback_loop_calibration(
+        self,
+        pod_id: str,
+        loop_id: str,
+        target_version: int,
+        expected_version: int,
+        operator: str = "thermal-ops",
+        reason: str = "operator_rollback",
+    ) -> dict[str, Any]:
+        """Restore a prior loop calibration; buffered readings are re-evaluated immediately."""
+        with self._lock:
+            record, audit = self.store.rollback_loop_baseline(
+                pod_id=pod_id,
+                loop_id=loop_id,
+                target_version=target_version,
+                expected_version=expected_version,
+                operator=operator,
+                reason=reason,
+            )
+            report = self.calibration_guard.sync_baseline(record)
+            self._latest_calibration[(pod_id, loop_id)] = report
+            return {
+                "baseline": record.to_dict(),
+                "rollback_audit": audit.to_dict(),
+                "calibration_warning": report.to_dict(),
+            }
+
+    def get_loop_calibration_warning(self, pod_id: str, loop_id: str) -> dict[str, Any]:
+        """Read the current recalibration warning for one coolant loop."""
+        with self._lock:
+            record = self.store.get_active_loop_baseline(pod_id, loop_id)
+            if record is None:
+                return {
+                    "pod_id": pod_id,
+                    "loop_id": loop_id,
+                    "baseline_version": 0,
+                    "warning_level": "OK",
+                    "needs_recalibration": False,
+                    "channels": {},
+                    "observed_sample_count": 0,
+                }
+            if self.calibration_guard.active_version(pod_id, loop_id) != record.baseline_version:
+                report = self.calibration_guard.sync_baseline(record)
+            else:
+                report = self.calibration_guard.report(pod_id, loop_id)
+            self._latest_calibration[(pod_id, loop_id)] = report
+            return report.to_dict()
+
     def replace_dead_probe(
         self,
         pod_id: str,
@@ -290,10 +394,14 @@ class LiquidCoolingRuntime:
             batch = self.ingestor.ingest_batch(normalized_inputs, flush=flush)
 
             decisions_out: list[dict[str, Any]] = []
+            calibration_out: dict[str, dict[str, Any]] = {}
             newly_quarantined_total: list[dict[str, Any]] = []
             engine = self._moments(pod_id)
 
             for frame in batch.accepted:
+                # Loop-scoped calibration warning is isolated per (pod, loop) and
+                # pinned to that loop's own active calibration version.
+                self._ensure_loop_calibration(frame.pod_id, frame.loop_id)
                 dead_assess = self.dead_probe_guard.evaluate(frame)
                 for ch in dead_assess.newly_quarantined:
                     diag = dead_assess.diagnostics[ch]
@@ -319,6 +427,13 @@ class LiquidCoolingRuntime:
                     else None
                 )
                 engine.update(healthy_numeric, cumulative_energy_kwh=energy_val)
+
+                calibration_report = self.calibration_guard.evaluate(
+                    frame,
+                    excluded_channels=dead_assess.dead_channels,
+                )
+                calibration_out[frame.loop_id] = calibration_report.to_dict()
+                self._latest_calibration[(frame.pod_id, frame.loop_id)] = calibration_report
 
                 norm_frame = self.normalizer.normalize(
                     frame,
@@ -346,6 +461,7 @@ class LiquidCoolingRuntime:
                     {
                         "event_id": frame.event_id,
                         "rack_id": frame.rack_id,
+                        "loop_id": frame.loop_id,
                         "action": decision.action.value,
                         "target_power_cap_kw": decision.target_power_cap_kw,
                         "anomaly_probability": round(anomaly.anomaly_probability, 6),
@@ -353,6 +469,9 @@ class LiquidCoolingRuntime:
                         "drift_severity": drift_report.severity.value,
                         "dead_channels": dead_assess.dead_channels,
                         "baseline_version": decision.baseline_version,
+                        "calibration_warning_level": calibration_report.warning_level.value,
+                        "calibration_baseline_version": calibration_report.baseline_version,
+                        "needs_recalibration": calibration_report.needs_recalibration,
                         "ledger_inserted": inserted,
                     }
                 )
@@ -365,6 +484,7 @@ class LiquidCoolingRuntime:
                 "dropped_late_ids": batch.dropped_late,
                 "buffered_count": batch.buffered_count,
                 "newly_quarantined": newly_quarantined_total,
+                "calibration_warnings": calibration_out,
                 "decisions": decisions_out,
             }
 
@@ -377,6 +497,17 @@ class LiquidCoolingRuntime:
             decision = self._latest_decision.get(pod_id)
             active_ledger = self.store.list_throttle_ledger(pod_id, active_only=True)
             audits = self.store.list_rollback_audits(pod_id)
+            loop_warnings: list[dict[str, Any]] = []
+            for _, loop_id in self.calibration_guard.known_loops(pod_id):
+                record = self.store.get_active_loop_baseline(pod_id, loop_id)
+                if record is None:
+                    continue
+                if self.calibration_guard.active_version(pod_id, loop_id) != record.baseline_version:
+                    report = self.calibration_guard.sync_baseline(record)
+                else:
+                    report = self.calibration_guard.report(pod_id, loop_id)
+                self._latest_calibration[(pod_id, loop_id)] = report
+                loop_warnings.append(report.to_dict())
             return {
                 "pod_id": pod_id,
                 "baseline_version": baseline.baseline_version if baseline else 0,
@@ -391,6 +522,7 @@ class LiquidCoolingRuntime:
                 "drift": drift.to_dict() if drift else None,
                 "latest_anomaly": anomaly.to_dict() if anomaly else None,
                 "latest_decision": decision.to_dict() if decision else None,
+                "calibration_warnings": loop_warnings,
                 "active_throttle_count": len(active_ledger),
                 "rollback_audit_count": len(audits),
             }

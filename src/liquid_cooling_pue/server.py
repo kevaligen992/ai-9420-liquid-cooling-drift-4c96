@@ -17,6 +17,9 @@ from .runtime import LiquidCoolingRuntime
 POD_TELEMETRY_RE = re.compile(r"^/api/v1/pods/([^/]+)/telemetry$")
 POD_DIAGNOSTICS_RE = re.compile(r"^/api/v1/pods/([^/]+)/diagnostics$")
 POD_DEAD_PROBES_RE = re.compile(r"^/api/v1/pods/([^/]+)/dead-probes$")
+LOOP_CALIBRATION_RE = re.compile(
+    r"^/api/v1/pods/([^/]+)/loops/([^/]+)/calibration$"
+)
 
 ROUTE_CATALOG: list[dict[str, str]] = [
     {"method": "GET", "path": "/healthz", "description": "Service liveness and SQLite WAL status"},
@@ -45,6 +48,16 @@ ROUTE_CATALOG: list[dict[str, str]] = [
         "method": "POST",
         "path": "/api/v1/cooling-baselines",
         "description": "Publish or roll back a versioned cooling baseline with optimistic locking",
+    },
+    {
+        "method": "GET",
+        "path": "/api/v1/pods/<pod_id>/loops/<loop_id>/calibration",
+        "description": "Read the per-loop recalibration warning against the loop's active calibration",
+    },
+    {
+        "method": "POST",
+        "path": "/api/v1/pods/<pod_id>/loops/<loop_id>/calibration",
+        "description": "Publish or roll back a loop-scoped calibration version with optimistic locking",
     },
 ]
 
@@ -131,6 +144,16 @@ class LiquidCoolingRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
+        match_loop = LOOP_CALIBRATION_RE.match(path)
+        if match_loop:
+            pod_id = match_loop.group(1)
+            loop_id = match_loop.group(2)
+            self._send_json(
+                HTTPStatus.OK,
+                self.server.runtime.get_loop_calibration_warning(pod_id, loop_id),
+            )
+            return
+
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "route_not_found", "path": path})
 
     def do_POST(self) -> None:  # noqa: N802
@@ -181,6 +204,51 @@ class LiquidCoolingRequestHandler(BaseHTTPRequestHandler):
                     expected_version=int(exp) if exp is not None else None,
                 )
                 self._send_json(HTTPStatus.OK, res)
+                return
+
+            match_loop_cal = LOOP_CALIBRATION_RE.match(path)
+            if match_loop_cal:
+                pod_id = match_loop_cal.group(1)
+                loop_id = match_loop_cal.group(2)
+                if "rollback_to_version" in body:
+                    if "expected_version" not in body:
+                        self._send_json(
+                            HTTPStatus.BAD_REQUEST,
+                            {"error": "ERR_INVALID_PAYLOAD", "message": "expected_version is required"},
+                        )
+                        return
+                    res = self.server.runtime.rollback_loop_calibration(
+                        pod_id=pod_id,
+                        loop_id=loop_id,
+                        target_version=int(body["rollback_to_version"]),
+                        expected_version=int(body["expected_version"]),
+                        operator=str(body.get("operator", "thermal-ops")),
+                        reason=str(body.get("reason", "api_rollback")),
+                    )
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+
+                means = body.get("channel_means")
+                stds = body.get("channel_stds")
+                if not isinstance(means, dict) or not isinstance(stds, dict):
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {
+                            "error": "ERR_INVALID_PAYLOAD",
+                            "message": "channel_means and channel_stds objects are required",
+                        },
+                    )
+                    return
+                exp = body.get("expected_version")
+                res = self.server.runtime.publish_loop_calibration(
+                    pod_id=pod_id,
+                    loop_id=loop_id,
+                    channel_means=means,
+                    channel_stds=stds,
+                    operator=str(body.get("operator", "thermal-ops")),
+                    expected_version=int(exp) if exp is not None else None,
+                )
+                self._send_json(HTTPStatus.CREATED, res)
                 return
 
             if path == "/api/v1/cooling-baselines":

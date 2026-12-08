@@ -99,6 +99,30 @@ class CoolingStateStore:
                     reason TEXT NOT NULL,
                     created_at REAL NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS loop_cooling_baselines (
+                    pod_id TEXT NOT NULL,
+                    loop_id TEXT NOT NULL,
+                    baseline_version INTEGER NOT NULL,
+                    channel_means_json TEXT NOT NULL,
+                    channel_stds_json TEXT NOT NULL,
+                    operator TEXT NOT NULL,
+                    source_action TEXT NOT NULL,
+                    parent_version INTEGER,
+                    created_at REAL NOT NULL,
+                    PRIMARY KEY (pod_id, loop_id, baseline_version)
+                );
+
+                CREATE TABLE IF NOT EXISTS loop_active_version (
+                    pod_id TEXT NOT NULL,
+                    loop_id TEXT NOT NULL,
+                    active_version INTEGER NOT NULL,
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY (pod_id, loop_id)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_loop_baselines_lookup
+                    ON loop_cooling_baselines (pod_id, loop_id, baseline_version);
                 """
             )
             self._conn.commit()
@@ -111,6 +135,210 @@ class CoolingStateStore:
     def close(self) -> None:
         with self._lock:
             self._conn.close()
+
+    # ----------------------------------------------------- loop-scoped baselines
+    def _current_loop_version_unlocked(self, pod_id: str, loop_id: str) -> int:
+        row = self._conn.execute(
+            "SELECT active_version FROM loop_active_version WHERE pod_id = ? AND loop_id = ?",
+            (pod_id, loop_id),
+        ).fetchone()
+        return int(row["active_version"]) if row is not None else 0
+
+    def publish_loop_baseline(
+        self,
+        pod_id: str,
+        loop_id: str,
+        channel_means: dict[str, float],
+        channel_stds: dict[str, float],
+        operator: str = "thermal-ops",
+        expected_version: int | None = None,
+        source_action: str = "PUBLISH",
+        parent_version: int | None = None,
+    ) -> CoolingBaselineRecord:
+        """Atomically publish a calibration version scoped to one coolant loop.
+
+        Version sequences are independent per ``(pod_id, loop_id)`` so two loops
+        of the same pod can roll out calibrations concurrently without
+        clashing.  Throttle ledgers are intentionally untouched here because they
+        are governed by the pod-level baseline lifecycle.
+        """
+        self._validate_baseline_maps(channel_means, channel_stds)
+        now = time.time()
+        with self._lock:
+            cur_ver = self._current_loop_version_unlocked(pod_id, loop_id)
+            if cur_ver > 0:
+                if expected_version is not None and expected_version != cur_ver:
+                    raise StateDbError(
+                        StateDbErrorCode.ERR_STALE_VERSION,
+                        f"loop {pod_id}/{loop_id} active version is {cur_ver}, "
+                        f"got expected_version={expected_version}",
+                    )
+            elif expected_version not in (None, 0):
+                raise StateDbError(
+                    StateDbErrorCode.ERR_STALE_VERSION,
+                    f"loop {pod_id}/{loop_id} has no baseline yet (version 0), "
+                    f"got expected_version={expected_version}",
+                )
+            new_ver = cur_ver + 1
+            norm_means = {str(k): float(v) for k, v in channel_means.items()}
+            norm_stds = {str(k): float(v) for k, v in channel_stds.items()}
+            self._conn.execute(
+                """
+                INSERT INTO loop_cooling_baselines (
+                    pod_id, loop_id, baseline_version, channel_means_json,
+                    channel_stds_json, operator, source_action, parent_version, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    pod_id,
+                    loop_id,
+                    new_ver,
+                    json.dumps(norm_means, sort_keys=True),
+                    json.dumps(norm_stds, sort_keys=True),
+                    operator,
+                    source_action,
+                    parent_version if parent_version is not None else (cur_ver or None),
+                    now,
+                ),
+            )
+            self._conn.execute(
+                """
+                INSERT INTO loop_active_version (pod_id, loop_id, active_version, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(pod_id, loop_id) DO UPDATE SET
+                    active_version = excluded.active_version,
+                    updated_at = excluded.updated_at
+                """,
+                (pod_id, loop_id, new_ver, now),
+            )
+            self._conn.commit()
+            return CoolingBaselineRecord(
+                pod_id=pod_id,
+                loop_id=loop_id,
+                baseline_version=new_ver,
+                channel_means=norm_means,
+                channel_stds=norm_stds,
+                operator=operator,
+                created_at=now,
+                source_action=source_action,
+                parent_version=parent_version if parent_version is not None else (cur_ver or None),
+            )
+
+    def get_active_loop_baseline(
+        self, pod_id: str, loop_id: str
+    ) -> CoolingBaselineRecord | None:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT b.*
+                FROM loop_cooling_baselines b
+                JOIN loop_active_version p
+                  ON b.pod_id = p.pod_id AND b.loop_id = p.loop_id
+                 AND b.baseline_version = p.active_version
+                WHERE p.pod_id = ? AND p.loop_id = ?
+                """,
+                (pod_id, loop_id),
+            ).fetchone()
+            return self._row_to_baseline(row) if row is not None else None
+
+    def get_loop_baseline_version(
+        self, pod_id: str, loop_id: str, version: int
+    ) -> CoolingBaselineRecord | None:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT * FROM loop_cooling_baselines
+                WHERE pod_id = ? AND loop_id = ? AND baseline_version = ?
+                """,
+                (pod_id, loop_id, version),
+            ).fetchone()
+            return self._row_to_baseline(row) if row is not None else None
+
+    def list_loop_baselines(self, pod_id: str) -> list[CoolingBaselineRecord]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM loop_cooling_baselines
+                WHERE pod_id = ?
+                ORDER BY loop_id, baseline_version
+                """,
+                (pod_id,),
+            ).fetchall()
+            return [self._row_to_baseline(r) for r in rows]
+
+    def rollback_loop_baseline(
+        self,
+        pod_id: str,
+        loop_id: str,
+        target_version: int,
+        expected_version: int,
+        operator: str = "thermal-ops",
+        reason: str = "operator_rollback",
+    ) -> tuple[CoolingBaselineRecord, RollbackAuditRecord]:
+        """Roll a single loop back to a prior calibration via a new monotonic version."""
+        with self._lock:
+            cur_ver = self._current_loop_version_unlocked(pod_id, loop_id)
+            if cur_ver == 0:
+                raise StateDbError(
+                    StateDbErrorCode.ERR_BASELINE_NOT_FOUND,
+                    f"loop {pod_id}/{loop_id} has no baseline to roll back",
+                )
+            if expected_version != cur_ver:
+                raise StateDbError(
+                    StateDbErrorCode.ERR_STALE_VERSION,
+                    f"loop {pod_id}/{loop_id} active version is {cur_ver}, "
+                    f"got expected_version={expected_version}",
+                )
+            target = self.get_loop_baseline_version(pod_id, loop_id, target_version)
+            if target is None or target_version >= cur_ver:
+                raise StateDbError(
+                    StateDbErrorCode.ERR_ROLLBACK_TARGET_INVALID,
+                    f"invalid rollback target_version={target_version} for active v{cur_ver} "
+                    f"on loop {pod_id}/{loop_id}",
+                )
+            new_record = self.publish_loop_baseline(
+                pod_id=pod_id,
+                loop_id=loop_id,
+                channel_means=target.channel_means,
+                channel_stds=target.channel_stds,
+                operator=operator,
+                expected_version=cur_ver,
+                source_action="ROLLBACK",
+                parent_version=target_version,
+            )
+            now = time.time()
+            cur = self._conn.execute(
+                """
+                INSERT INTO rollback_audit (
+                    pod_id, from_version, to_version, new_version,
+                    invalidated_decisions, operator, reason, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    pod_id,
+                    cur_ver,
+                    target_version,
+                    new_record.baseline_version,
+                    0,
+                    operator,
+                    f"{reason} (loop={loop_id})",
+                    now,
+                ),
+            )
+            audit_id = int(cur.lastrowid or 0)
+            self._conn.commit()
+            audit = RollbackAuditRecord(
+                audit_id=audit_id,
+                pod_id=pod_id,
+                from_version=cur_ver,
+                to_version=target_version,
+                new_version=new_record.baseline_version,
+                invalidated_decisions=0,
+                operator=operator,
+                reason=f"{reason} (loop={loop_id})",
+                created_at=now,
+            )
+            return new_record, audit
 
     def _current_version_unlocked(self, pod_id: str) -> int:
         row = self._conn.execute(
