@@ -1,0 +1,96 @@
+{
+  "pod_id": "pod-lc-01",
+  "loop_id": "cdu-loop-a",
+  "baseline": {
+    "baseline_id": "base-lc-01",
+    "pod_id": "pod-lc-01",
+    "loop_id": "cdu-loop-a",
+    "channel_means": {
+      "delta_t_c": 8.5,
+      "coolant_flow_lpm": 62.0,
+      "pue": 1.14,
+      "it_power_kw": 36.0,
+      "facility_power_kw": 41.04,
+      "inlet_temp_c": 26.0
+    },
+    "channel_stds": {
+      "delta_t_c": 0.9,
+      "coolant_flow_lpm": 3.5,
+      "pue": 0.025,
+      "it_power_kw": 4.0,
+      "facility_power_kw": 4.6,
+      "inlet_temp_c": 1.2
+    },
+    "operator": "thermal-ops"
+  },
+  "samples": [
+    {
+      "event_id": "evt-001",
+      "pod_id": "pod-lc-01",
+      "rack_id": "rack-01",
+      "loop_id": "cdu-loop-a",
+      "ts": 1733600001.0,
+      "inlet_temp": 26.1,
+      "outlet_temp": 34.6,
+      "temp_unit": "C",
+      "coolant_flow": 61.8,
+      "flow_unit": "L/min",
+      "it_power": 35.8,
+      "facility_power": 40.82,
+      "power_unit": "kW",
+      "cumulative_energy_kwh": 1000000000120.4,
+      "probe_flags": {}
+    },
+    {
+      "event_id": "evt-002",
+      "pod_id": "pod-lc-01",
+      "rack_id": "rack-01",
+      "loop_id": "cdu-loop-a",
+      "ts": 1733600003.0,
+      "inlet_temp": 299.35,
+      "outlet_temp": 307.95,
+      "temp_unit": "K",
+      "coolant_flow": 3.72,
+      "flow_unit": "m3/h",
+      "it_power": 36200.0,
+      "facility_power": 41340.0,
+      "power_unit": "W",
+      "cumulative_energy_kwh": 1000000000121.2,
+      "probe_flags": {}
+    },
+    {
+      "event_id": "evt-003",
+      "pod_id": "pod-lc-01",
+      "rack_id": "rack-01",
+      "loop_id": "cdu-loop-a",
+      "ts": 1733600002.0,
+      "inlet_temp": 26.0,
+      "outlet_temp": 34.4,
+      "temp_unit": "C",
+      "coolant_flow": 62.1,
+      "flow_unit": "L/min",
+      "it_power": 35.9,
+      "facility_power": 40.91,
+      "power_unit": "kW",
+      "cumulative_energy_kwh": 1000000000120.8,
+      "probe_flags": {}
+    },
+    {
+      "event_id": "evt-004",
+      "pod_id": "pod-lc-01",
+      "rack_id": "rack-02",
+      "loop_id": "cdu-loop-a",
+      "ts": 1733600004.0,
+      "inlet_temp": 26.2,
+      "outlet_temp": 48.9,
+      "temp_unit": "C",
+      "coolant_flow": 45.0,
+      "flow_unit": "L/min",
+      "it_power": 39.5,
+      "facility_power": 53.3,
+      "power_unit": "kW",
+      "cumulative_energy_kwh": 1000000000122.9,
+      "probe_flags": {"inlet_temp_c": "STUCK"}
+    }
+  ]
+}
